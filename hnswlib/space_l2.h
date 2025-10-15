@@ -3,6 +3,13 @@
 
 namespace hnswlib {
 
+/**
+ * @brief 計算兩個向量的歐氏距離的平方 (L2-squared)。
+ * @param pVect1v 指向第一個向量的指標。
+ * @param pVect2v 指向第二個向量的指標。
+ * @param qty_ptr 指向向量維度的指標。
+ * @return 兩個向量之間的 L2 平方距離。
+ */
 static float
 L2Sqr(const void *pVect1v, const void *pVect2v, const void *qty_ptr) {
     float *pVect1 = (float *) pVect1v;
@@ -21,7 +28,7 @@ L2Sqr(const void *pVect1v, const void *pVect2v, const void *qty_ptr) {
 
 #if defined(USE_AVX512)
 
-// Favor using AVX512 if available.
+// 使用 AVX512 指令集優化的 L2 平方距離計算函式 (針對維度為 16 的倍數)。
 static float
 L2SqrSIMD16ExtAVX512(const void *pVect1v, const void *pVect2v, const void *qty_ptr) {
     float *pVect1 = (float *) pVect1v;
@@ -35,6 +42,7 @@ L2SqrSIMD16ExtAVX512(const void *pVect1v, const void *pVect2v, const void *qty_p
     __m512 diff, v1, v2;
     __m512 sum = _mm512_set1_ps(0);
 
+    // 一次處理 16 個浮點數
     while (pVect1 < pEnd1) {
         v1 = _mm512_loadu_ps(pVect1);
         pVect1 += 16;
@@ -56,7 +64,7 @@ L2SqrSIMD16ExtAVX512(const void *pVect1v, const void *pVect2v, const void *qty_p
 
 #if defined(USE_AVX)
 
-// Favor using AVX if available.
+// 使用 AVX 指令集優化的 L2 平方距離計算函式 (針對維度為 16 的倍數)。
 static float
 L2SqrSIMD16ExtAVX(const void *pVect1v, const void *pVect2v, const void *qty_ptr) {
     float *pVect1 = (float *) pVect1v;
@@ -70,6 +78,7 @@ L2SqrSIMD16ExtAVX(const void *pVect1v, const void *pVect2v, const void *qty_ptr)
     __m256 diff, v1, v2;
     __m256 sum = _mm256_set1_ps(0);
 
+    // 一次處理 16 個浮點數 (兩個 __m256)
     while (pVect1 < pEnd1) {
         v1 = _mm256_loadu_ps(pVect1);
         pVect1 += 8;
@@ -94,6 +103,7 @@ L2SqrSIMD16ExtAVX(const void *pVect1v, const void *pVect2v, const void *qty_ptr)
 
 #if defined(USE_SSE)
 
+// 使用 SSE 指令集優化的 L2 平方距離計算函式 (針對維度為 16 的倍數)。
 static float
 L2SqrSIMD16ExtSSE(const void *pVect1v, const void *pVect2v, const void *qty_ptr) {
     float *pVect1 = (float *) pVect1v;
@@ -107,6 +117,7 @@ L2SqrSIMD16ExtSSE(const void *pVect1v, const void *pVect2v, const void *qty_ptr)
     __m128 diff, v1, v2;
     __m128 sum = _mm_set1_ps(0);
 
+    // 一次處理 16 個浮點數 (四個 __m128)
     while (pVect1 < pEnd1) {
         //_mm_prefetch((char*)(pVect2 + 16), _MM_HINT_T0);
         v1 = _mm_loadu_ps(pVect1);
@@ -144,8 +155,10 @@ L2SqrSIMD16ExtSSE(const void *pVect1v, const void *pVect2v, const void *qty_ptr)
 #endif
 
 #if defined(USE_SSE) || defined(USE_AVX) || defined(USE_AVX512)
+// 根據編譯時的指令集支援，選擇最優的 SIMD 函式
 static DISTFUNC<float> L2SqrSIMD16Ext = L2SqrSIMD16ExtSSE;
 
+// 處理維度不是 16 的倍數的情況
 static float
 L2SqrSIMD16ExtResiduals(const void *pVect1v, const void *pVect2v, const void *qty_ptr) {
     size_t qty = *((size_t *) qty_ptr);
@@ -162,6 +175,7 @@ L2SqrSIMD16ExtResiduals(const void *pVect1v, const void *pVect2v, const void *qt
 
 
 #if defined(USE_SSE)
+// 使用 SSE 指令集優化的 L2 平方距離計算函式 (針對維度為 4 的倍數)。
 static float
 L2SqrSIMD4Ext(const void *pVect1v, const void *pVect2v, const void *qty_ptr) {
     float PORTABLE_ALIGN32 TmpRes[8];
@@ -189,6 +203,7 @@ L2SqrSIMD4Ext(const void *pVect1v, const void *pVect2v, const void *qty_ptr) {
     return TmpRes[0] + TmpRes[1] + TmpRes[2] + TmpRes[3];
 }
 
+// 處理維度不是 4 的倍數的情況
 static float
 L2SqrSIMD4ExtResiduals(const void *pVect1v, const void *pVect2v, const void *qty_ptr) {
     size_t qty = *((size_t *) qty_ptr);
@@ -205,6 +220,13 @@ L2SqrSIMD4ExtResiduals(const void *pVect1v, const void *pVect2v, const void *qty
 }
 #endif
 
+/**
+ * @class L2Space
+ * @brief 實現 L2 (歐氏) 空間的 SpaceInterface。
+ *
+ * 這個類別在建構時會根據 CPU 的能力和向量維度，自動選擇最優的距離計算函式
+ * (純 C++, SSE, AVX, 或 AVX512)。
+ */
 class L2Space : public SpaceInterface<float> {
     DISTFUNC<float> fstdistfunc_;
     size_t data_size_;
@@ -224,6 +246,7 @@ class L2Space : public SpaceInterface<float> {
             L2SqrSIMD16Ext = L2SqrSIMD16ExtAVX;
     #endif
 
+        // 根據維度選擇最合適的 SIMD 函式
         if (dim % 16 == 0)
             fstdistfunc_ = L2SqrSIMD16Ext;
         else if (dim % 4 == 0)
@@ -252,6 +275,7 @@ class L2Space : public SpaceInterface<float> {
     ~L2Space() {}
 };
 
+// L2 距離計算，用於整數向量 (4-byte aligned)
 static int
 L2SqrI4x(const void *__restrict pVect1, const void *__restrict pVect2, const void *__restrict qty_ptr) {
     size_t qty = *((size_t *) qty_ptr);
@@ -277,6 +301,7 @@ L2SqrI4x(const void *__restrict pVect1, const void *__restrict pVect2, const voi
     return (res);
 }
 
+// L2 距離計算，用於整數向量 (通用)
 static int L2SqrI(const void* __restrict pVect1, const void* __restrict pVect2, const void* __restrict qty_ptr) {
     size_t qty = *((size_t*)qty_ptr);
     int res = 0;
@@ -291,6 +316,10 @@ static int L2SqrI(const void* __restrict pVect1, const void* __restrict pVect2, 
     return (res);
 }
 
+/**
+ * @class L2SpaceI
+ * @brief 實現 L2 空間，但用於整數 (unsigned char) 向量。
+ */
 class L2SpaceI : public SpaceInterface<int> {
     DISTFUNC<int> fstdistfunc_;
     size_t data_size_;

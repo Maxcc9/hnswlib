@@ -4,71 +4,117 @@
 #include "hnswlib.h"
 #include <atomic>
 #include <random>
-#include <stdlib.h>
+#include <stdlib.h> 
 #include <assert.h>
 #include <unordered_set>
 #include <list>
 #include <memory>
 
 namespace hnswlib {
+// 用於內部節點 ID 的類型
 typedef unsigned int tableint;
+// 用於儲存連結列表大小的類型
 typedef unsigned int linklistsizeint;
 
+/**
+ * @class HierarchicalNSW
+ * @brief HNSW (Hierarchical Navigable Small World) 演算法的實現。
+ *
+ * HNSW 是一種用於近似最近鄰搜尋的高效演算法。它建立了一個多層的圖結構，
+ * 每一層都是一個 NSW 圖。搜尋從頂層（最稀疏的圖）開始，快速定位到目標區域，
+ * 然後逐層下降，直到在最底層（包含所有點的圖）進行精細搜尋。
+ *
+ * @tparam dist_t 距離計算的資料類型 (例如 float 或 int)。
+ */
 template<typename dist_t>
 class HierarchicalNSW : public AlgorithmInterface<dist_t> {
  public:
+    // 用於鎖定標籤操作的互斥鎖數量
     static const tableint MAX_LABEL_OPERATION_LOCKS = 65536;
+    // 用於標記節點為已刪除的位元遮罩
     static const unsigned char DELETE_MARK = 0x01;
 
+    // 索引能容納的最大元素數量
     size_t max_elements_{0};
-    mutable std::atomic<size_t> cur_element_count{0};  // current number of elements
+    // 當前索引中的元素數量 (原子操作)
+    mutable std::atomic<size_t> cur_element_count{0};
+    // 每個元素（資料+連結列表）的大小
     size_t size_data_per_element_{0};
+    // 每個元素在非 0 層的連結列表大小
     size_t size_links_per_element_{0};
-    mutable std::atomic<size_t> num_deleted_{0};  // number of deleted elements
+    // 已被標記為刪除的元素數量 (原子操作)
+    mutable std::atomic<size_t> num_deleted_{0};
+    // 每個節點的鄰居數量 (建構時)
     size_t M_{0};
+    // 每個節點的最大鄰居數量
     size_t maxM_{0};
+    // 第 0 層節點的最大鄰居數量
     size_t maxM0_{0};
+    // 建構索引時的搜尋範圍 (ef)
     size_t ef_construction_{0};
+    // 查詢時的搜尋範圍 (ef)
     size_t ef_{ 0 };
 
+    // 用於計算節點層級的隨機分佈參數
     double mult_{0.0}, revSize_{0.0};
+    // 當前圖的最高層級
     int maxlevel_{0};
 
+    // 用於管理 VisitedList 的執行緒安全池
     std::unique_ptr<VisitedListPool> visited_list_pool_{nullptr};
 
-    // Locks operations with element by label value
+    // 用於鎖定特定標籤操作的互斥鎖陣列，以減少鎖競爭
     mutable std::vector<std::mutex> label_op_locks_;
 
+    // 全域互斥鎖，用於保護入口點等全域變數
     std::mutex global;
+    // 每個節點的連結列表的互斥鎖
     std::vector<std::mutex> link_list_locks_;
 
+    // 圖的入口點節點 ID
     tableint enterpoint_node_{0};
 
+    // 第 0 層的連結列表大小
     size_t size_links_level0_{0};
+    // 記憶體佈局的偏移量
     size_t offsetData_{0}, offsetLevel0_{0}, label_offset_{ 0 };
 
+    // 第 0 層的資料和連結列表儲存在一個連續的記憶體塊中
     char *data_level0_memory_{nullptr};
+    // 指向每個元素在第 1 層及以上層的連結列表的指標陣列
     char **linkLists_{nullptr};
-    std::vector<int> element_levels_;  // keeps level of each element
+    // 儲存每個元素的層級
+    std::vector<int> element_levels_;
 
+    // 每個資料點的特徵向量大小
     size_t data_size_{0};
 
+    // 距離計算函式
     DISTFUNC<dist_t> fstdistfunc_;
+    // 傳遞給距離計算函式的參數
     void *dist_func_param_{nullptr};
 
-    mutable std::mutex label_lookup_lock;  // lock for label_lookup_
+    // 用於保護 label_lookup_ 的互斥鎖
+    mutable std::mutex label_lookup_lock;
+    // 將外部標籤映射到內部節點 ID 的字典
     std::unordered_map<labeltype, tableint> label_lookup_;
 
+    // 用於生成隨機層級的亂數引擎
     std::default_random_engine level_generator_;
+    // 用於在更新時決定是否更新鄰居的亂數引擎
     std::default_random_engine update_probability_generator_;
 
+    // 用於效能評估的計數器
     mutable std::atomic<long> metric_distance_computations{0};
     mutable std::atomic<long> metric_hops{0};
 
-    bool allow_replace_deleted_ = false;  // flag to replace deleted elements (marked as deleted) during insertions
+    // 是否允許在插入時替換已刪除的節點
+    bool allow_replace_deleted_ = false;
 
-    std::mutex deleted_elements_lock;  // lock for deleted_elements
-    std::unordered_set<tableint> deleted_elements;  // contains internal ids of deleted elements
+    // 用於保護 deleted_elements 的互斥鎖
+    std::mutex deleted_elements_lock;
+    // 儲存已刪除節點的內部 ID
+    std::unordered_set<tableint> deleted_elements;
 
 
     HierarchicalNSW(SpaceInterface<dist_t> *s) {
@@ -148,6 +194,9 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         clear();
     }
 
+    /**
+     * @brief 清理索引，釋放所有記憶體。
+     */
     void clear() {
         free(data_level0_memory_);
         data_level0_memory_ = nullptr;
@@ -162,6 +211,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
     }
 
 
+    // 用於優先佇列的比較器，按距離從小到大排序
     struct CompareByFirst {
         constexpr bool operator()(std::pair<dist_t, tableint> const& a,
             std::pair<dist_t, tableint> const& b) const noexcept {
@@ -169,19 +219,19 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         }
     };
 
-
+    // 設定查詢時的搜尋範圍 ef
     void setEf(size_t ef) {
         ef_ = ef;
     }
 
-
+    // 根據標籤獲取對應的互斥鎖
     inline std::mutex& getLabelOpMutex(labeltype label) const {
         // calculate hash
         size_t lock_id = label & (MAX_LABEL_OPERATION_LOCKS - 1);
         return label_op_locks_[lock_id];
     }
 
-
+    // 根據內部 ID 獲取外部標籤
     inline labeltype getExternalLabel(tableint internal_id) const {
         labeltype return_label;
         memcpy(&return_label, (data_level0_memory_ + internal_id * size_data_per_element_ + label_offset_), sizeof(labeltype));
@@ -203,7 +253,11 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         return (data_level0_memory_ + internal_id * size_data_per_element_ + offsetData_);
     }
 
-
+    /**
+     * @brief 根據指數分佈隨機生成一個層級。
+     * @param reverse_size 1/log(M)
+     * @return 新節點的層級。
+     */
     int getRandomLevel(double reverse_size) {
         std::uniform_real_distribution<double> distribution(0.0, 1.0);
         double r = -log(distribution(level_generator_)) * reverse_size;
@@ -222,6 +276,13 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         return num_deleted_;
     }
 
+    /**
+     * @brief 在指定層級上進行貪婪搜尋，找到離查詢點最近的 ef_construction 個候選點。
+     * @param ep_id 搜尋的起始節點 ID。
+     * @param data_point 查詢向量。
+     * @param layer 要搜尋的層級。
+     * @return 一個優先佇列，包含候選點的 (距離, ID) 對。
+     */
     std::priority_queue<std::pair<dist_t, tableint>, std::vector<std::pair<dist_t, tableint>>, CompareByFirst>
     searchBaseLayer(tableint ep_id, const void *data_point, int layer) {
         VisitedList *vl = visited_list_pool_->getFreeVisitedList();
@@ -305,7 +366,20 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
     }
 
 
-    // bare_bone_search means there is no check for deletions and stop condition is ignored in return of extra performance
+    /**
+     * @brief 在第 0 層進行的單執行緒優化搜尋。
+     *
+     * 這是 HNSW 中最耗時的部分，因此有特別的最佳化版本。
+     *
+     * @tparam bare_bone_search 如果為 true，則不做刪除檢查，效能更高。
+     * @tparam collect_metrics 是否收集效能指標。
+     * @param ep_id 搜尋的起始節點 ID。
+     * @param data_point 查詢向量。
+     * @param ef 搜尋範圍。
+     * @param isIdAllowed 過濾器函式。
+     * @param stop_condition 自訂的停止條件。
+     * @return 一個優先佇列，包含結果。
+     */
     template <bool bare_bone_search = true, bool collect_metrics = false>
     std::priority_queue<std::pair<dist_t, tableint>, std::vector<std::pair<dist_t, tableint>>, CompareByFirst>
     searchBaseLayerST(
@@ -323,7 +397,8 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
 
         dist_t lowerBound;
         if (bare_bone_search || 
-            (!isMarkedDeleted(ep_id) && ((!isIdAllowed) || (*isIdAllowed)(getExternalLabel(ep_id))))) {
+            (!isMarkedDeleted(ep_id) && ((!isIdAllowed) || (*isIdAllowed)(getExternalLabel(ep_id)))))
+        {
             char* ep_data = getDataByInternalId(ep_id);
             dist_t dist = fstdistfunc_(data_point, ep_data, dist_func_param_);
             lowerBound = dist;
@@ -404,7 +479,8 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
 #endif
 
                         if (bare_bone_search || 
-                            (!isMarkedDeleted(candidate_id) && ((!isIdAllowed) || (*isIdAllowed)(getExternalLabel(candidate_id))))) {
+                            (!isMarkedDeleted(candidate_id) && ((!isIdAllowed) || (*isIdAllowed)(getExternalLabel(candidate_id)))))
+                        {
                             top_candidates.emplace(dist, candidate_id);
                             if (!bare_bone_search && stop_condition) {
                                 stop_condition->add_point_to_result(getExternalLabel(candidate_id), currObj1, dist);
@@ -439,7 +515,15 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         return top_candidates;
     }
 
-
+    /**
+     * @brief 從候選點中選出 M 個鄰居的啟發式演算法。
+     *
+     * 這個演算法不僅考慮與查詢點的距離，也考慮鄰居之間的距離，
+     * 旨在選出分佈更均勻的鄰居，提高圖的導航性。
+     *
+     * @param top_candidates 包含候選點的優先佇列。
+     * @param M 要選擇的鄰居數量。
+     */
     void getNeighborsByHeuristic2(
         std::priority_queue<std::pair<dist_t, tableint>, std::vector<std::pair<dist_t, tableint>>, CompareByFirst> &top_candidates,
         const size_t M) {
@@ -502,7 +586,20 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         return level == 0 ? get_linklist0(internal_id) : get_linklist(internal_id, level);
     }
 
-
+    /**
+     * @brief 將新節點與其選定的鄰居互相連接。
+     *
+     * 對於新節點，將其鄰居列表設置為選定的鄰居。
+     * 對於每個選定的鄰居，也嘗試將新節點加入其鄰居列表。如果鄰居列表已滿，
+     * 則使用啟發式規則（移除最遠的或最不合適的鄰居）來騰出空間。
+     *
+     * @param data_point 新節點的資料。
+     * @param cur_c 新節點的內部 ID。
+     * @param top_candidates 選定的鄰居。
+     * @param level 當前操作的層級。
+     * @param isUpdate 是否是更新操作。
+     * @return 下一層搜尋的入口點。
+     */
     tableint mutuallyConnectNewElement(
         const void *data_point,
         tableint cur_c,
@@ -629,7 +726,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         return next_closest_entry_point;
     }
 
-
+    // 調整索引的最大容量
     void resizeIndex(size_t new_max_elements) {
         if (new_max_elements < cur_element_count)
             throw std::runtime_error("Cannot resize, max element is less than the current number of elements");
@@ -682,6 +779,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         return size;
     }
 
+    // 儲存索引到檔案
     void saveIndex(const std::string &location) {
         std::ofstream output(location, std::ios::binary);
         std::streampos position;
@@ -712,7 +810,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         output.close();
     }
 
-
+    // 從檔案載入索引
     void loadIndex(const std::string &location, SpaceInterface<dist_t> *s, size_t max_elements_i = 0) {
         std::ifstream input(location, std::ios::binary);
 
@@ -821,7 +919,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         return;
     }
 
-
+    // 根據標籤獲取資料向量
     template<typename data_t>
     std::vector<data_t> getDataByLabel(labeltype label) const {
         // lock all operations with element by label
@@ -847,9 +945,14 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
     }
 
 
-    /*
-    * Marks an element with the given label deleted, does NOT really change the current graph.
-    */
+    /**
+     * @brief 標記一個元素為已刪除。
+     *
+     * 這是一個邏輯刪除，並不會立即從圖中移除節點，只是將其標記。 
+     * 搜尋時會跳過被標記的節點。
+     *
+     * @param label 要刪除的元素的標籤。
+     */
     void markDelete(labeltype label) {
         // lock all operations with element by label
         std::unique_lock <std::mutex> lock_label(getLabelOpMutex(label));
@@ -886,12 +989,12 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
     }
 
 
-    /*
-    * Removes the deleted mark of the node, does NOT really change the current graph.
-    * 
-    * Note: the method is not safe to use when replacement of deleted elements is enabled,
-    *  because elements marked as deleted can be completely removed by addPoint
-    */
+    /**
+     * @brief 取消元素的刪除標記。
+     * 
+     * 注意：當啟用替換已刪除元素的功能時，使用此方法可能不安全，
+     * 因為標記為已刪除的元素可能已被 addPoint 完全移除。
+     */
     void unmarkDelete(labeltype label) {
         // lock all operations with element by label
         std::unique_lock <std::mutex> lock_label(getLabelOpMutex(label));
@@ -928,9 +1031,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
     }
 
 
-    /*
-    * Checks the first 16 bits of the memory to see if the element is marked deleted.
-    */
+    // 檢查一個元素是否被標記為已刪除
     bool isMarkedDeleted(tableint internalId) const {
         unsigned char *ll_cur = ((unsigned char*)get_linklist0(internalId)) + 2;
         return *ll_cur & DELETE_MARK;
@@ -947,10 +1048,20 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
     }
 
 
-    /*
-    * Adds point. Updates the point if it is already in the index.
-    * If replacement of deleted elements is enabled: replaces previously deleted point if any, updating it with new point
-    */
+    /**
+     * @brief 添加一個新的資料點到 HNSW 圖中。
+     *
+     * 這是 HNSW 演算法的核心。過程如下：
+     * 1. 為新節點隨機選擇一個層級。
+     * 2. 從最高層開始，貪婪地搜尋離新節點最近的鄰居，作為下一層的入口點。
+     * 3. 逐層下降，重複步驟 2，直到到達新節點的目標層級。
+     * 4. 在從目標層級到第 0 層的每一層，為新節點找到 ef_construction 個最近的候選鄰居。
+     * 5. 從這些候選者中，使用啟發式演算法選出 M 個鄰居，並與新節點建立雙向連接。
+     *
+     * @param data_point 指向資料點特徵向量的指標。
+     * @param label 資料點的標籤。
+     * @param replace_deleted 是否允許替換已刪除的節點。
+     */
     void addPoint(const void *data_point, labeltype label, bool replace_deleted = false) {
         if ((allow_replace_deleted_ == false) && (replace_deleted == true)) {
             throw std::runtime_error("Replacement of deleted elements is disabled in constructor");
@@ -991,7 +1102,15 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         }
     }
 
-
+    /**
+     * @brief 更新一個已存在點的特徵向量。
+     *
+     * 這比刪除再插入更有效率。它會修復受影響鄰居的連接。
+     *
+     * @param dataPoint 新的特徵向量。
+     * @param internalId 要更新的點的內部 ID。
+     * @param updateNeighborProbability 更新其鄰居連接的機率。
+     */
     void updatePoint(const void *dataPoint, tableint internalId, float updateNeighborProbability) {
         // update the feature vector associated with existing point with new vector
         memcpy(getDataByInternalId(internalId), dataPoint, data_size_);
@@ -1266,7 +1385,19 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         return cur_c;
     }
 
-
+    /**
+     * @brief 搜尋 k 個最近鄰。
+     *
+     * 搜尋過程與插入類似：
+     * 1. 從頂層入口點開始，貪婪地向下搜尋，找到在第 0 層的最佳入口點。
+     * 2. 在第 0 層，以該入口點為起點，使用 beam search (或 best-first search) 找到 ef 個最近的候選點。
+     * 3. 從這些候選點中選出 k 個最近的點作為最終結果。
+     *
+     * @param query_data 查詢向量。
+     * @param k 要尋找的鄰居數量。
+     * @param isIdAllowed 過濾器函式。
+     * @return 一個優先佇列，包含 k 個最近鄰。
+     */
     std::priority_queue<std::pair<dist_t, labeltype >>
     searchKnn(const void *query_data, size_t k, BaseFilterFunctor* isIdAllowed = nullptr) const {
         std::priority_queue<std::pair<dist_t, labeltype >> result;
@@ -1378,6 +1509,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
     }
 
 
+    // 檢查圖的完整性，用於除錯
     void checkIntegrity() {
         int connections_checked = 0;
         std::vector <int > inbound_connections_num(cur_element_count, 0);

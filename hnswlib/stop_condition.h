@@ -6,15 +6,31 @@
 
 namespace hnswlib {
 
+/**
+ * @class BaseMultiVectorSpace
+ * @brief 一個抽象基礎類別，用於處理一個文件 (doc) 對應多個向量的情況。
+ *
+ * 它擴展了 SpaceInterface，增加了獲取和設置與向量關聯的文件 ID 的功能。
+ *
+ * @tparam DOCIDTYPE 文件 ID 的資料類型。
+ */
 template<typename DOCIDTYPE>
 class BaseMultiVectorSpace : public SpaceInterface<float> {
  public:
+    // 從資料點中獲取文件 ID。
     virtual DOCIDTYPE get_doc_id(const void *datapoint) = 0;
 
+    // 為資料點設置文件 ID。
     virtual void set_doc_id(void *datapoint, DOCIDTYPE doc_id) = 0;
 };
 
 
+/**
+ * @class MultiVectorL2Space
+ * @brief 為 L2 空間實現 BaseMultiVectorSpace。
+ *
+ * 向量資料的佈局是 [vector, doc_id]。
+ */
 template<typename DOCIDTYPE>
 class MultiVectorL2Space : public BaseMultiVectorSpace<DOCIDTYPE> {
     DISTFUNC<float> fstdistfunc_;
@@ -74,6 +90,12 @@ class MultiVectorL2Space : public BaseMultiVectorSpace<DOCIDTYPE> {
 };
 
 
+/**
+ * @class MultiVectorInnerProductSpace
+ * @brief 為內積空間實現 BaseMultiVectorSpace。
+ *
+ * 向量資料的佈局是 [vector, doc_id]。
+ */
 template<typename DOCIDTYPE>
 class MultiVectorInnerProductSpace : public BaseMultiVectorSpace<DOCIDTYPE> {
     DISTFUNC<float> fstdistfunc_;
@@ -143,13 +165,20 @@ class MultiVectorInnerProductSpace : public BaseMultiVectorSpace<DOCIDTYPE> {
 };
 
 
+/**
+ * @class MultiVectorSearchStopCondition
+ * @brief 一個搜尋停止條件，用於一個文件對應多個向量的場景。
+ *
+ * 目標是找到 `num_docs_to_search` 個最近的獨立文件。
+ * 它會收集 `ef_collection` 個候選文件，然後從中篩選出最終結果。
+ */
 template<typename DOCIDTYPE, typename dist_t>
 class MultiVectorSearchStopCondition : public BaseSearchStopCondition<dist_t> {
-    size_t curr_num_docs_;
-    size_t num_docs_to_search_;
-    size_t ef_collection_;
-    std::unordered_map<DOCIDTYPE, size_t> doc_counter_;
-    std::priority_queue<std::pair<dist_t, DOCIDTYPE>> search_results_;
+    size_t curr_num_docs_;      // 目前找到的獨立文件數量
+    size_t num_docs_to_search_; // 目標要找的獨立文件數量
+    size_t ef_collection_;      // 候選池中的文件數量
+    std::unordered_map<DOCIDTYPE, size_t> doc_counter_; // 記錄每個文件有多少個向量在結果中
+    std::priority_queue<std::pair<dist_t, DOCIDTYPE>> search_results_; // 搜尋結果
     BaseMultiVectorSpace<DOCIDTYPE>& space_;
 
  public:
@@ -163,6 +192,7 @@ class MultiVectorSearchStopCondition : public BaseSearchStopCondition<dist_t> {
             ef_collection_ = std::max(ef_collection, num_docs_to_search);
         }
 
+    // 將一個點加入結果時的處理
     void add_point_to_result(labeltype label, const void *datapoint, dist_t dist) override {
         DOCIDTYPE doc_id = space_.get_doc_id(datapoint);
         if (doc_counter_[doc_id] == 0) {
@@ -172,6 +202,7 @@ class MultiVectorSearchStopCondition : public BaseSearchStopCondition<dist_t> {
         doc_counter_[doc_id] += 1;
     }
 
+    // 從結果中移除一個點時的處理
     void remove_point_from_result(labeltype label, const void *datapoint, dist_t dist) override {
         DOCIDTYPE doc_id = space_.get_doc_id(datapoint);
         doc_counter_[doc_id] -= 1;
@@ -181,22 +212,29 @@ class MultiVectorSearchStopCondition : public BaseSearchStopCondition<dist_t> {
         search_results_.pop();
     }
 
+    // 判斷是否應該停止搜尋
     bool should_stop_search(dist_t candidate_dist, dist_t lowerBound) override {
+        // 如果候選點的距離比目前最遠的結果還遠，且已找到足夠的候選文件，則停止
         bool stop_search = candidate_dist > lowerBound && curr_num_docs_ == ef_collection_;
         return stop_search;
     }
 
+    // 判斷是否應該考慮一個候選點
     bool should_consider_candidate(dist_t candidate_dist, dist_t lowerBound) override {
+        // 如果尚未找滿候選文件，或者候選點比目前最遠的結果更近，則考慮
         bool flag_consider_candidate = curr_num_docs_ < ef_collection_ || lowerBound > candidate_dist;
         return flag_consider_candidate;
     }
 
+    // 判斷是否需要移除多餘的結果
     bool should_remove_extra() override {
         bool flag_remove_extra = curr_num_docs_ > ef_collection_;
         return flag_remove_extra;
     }
 
+    // 在搜尋結束後過濾最終結果
     void filter_results(std::vector<std::pair<dist_t, labeltype >> &candidates) override {
+        // 將結果縮減到目標文件數量
         while (curr_num_docs_ > num_docs_to_search_) {
             dist_t dist_cand = candidates.back().first;
             dist_t dist_res = search_results_.top().first;
@@ -215,12 +253,19 @@ class MultiVectorSearchStopCondition : public BaseSearchStopCondition<dist_t> {
 };
 
 
+/**
+ * @class EpsilonSearchStopCondition
+ * @brief 一個基於半徑 (epsilon) 的搜尋停止條件。
+ *
+ * 搜尋目標是找到所有在 `epsilon` 半徑內的鄰居。
+ * `min_num_candidates` 和 `max_num_candidates` 用於控制結果的數量範圍。
+ */
 template<typename dist_t>
 class EpsilonSearchStopCondition : public BaseSearchStopCondition<dist_t> {
-    float epsilon_;
-    size_t min_num_candidates_;
-    size_t max_num_candidates_;
-    size_t curr_num_items_;
+    float epsilon_;             // 搜尋半徑
+    size_t min_num_candidates_; // 最少候選者數量
+    size_t max_num_candidates_; // 最多候選者數量
+    size_t curr_num_items_;     // 目前找到的項目數量
 
  public:
     EpsilonSearchStopCondition(float epsilon, size_t min_num_candidates, size_t max_num_candidates) {
@@ -239,33 +284,38 @@ class EpsilonSearchStopCondition : public BaseSearchStopCondition<dist_t> {
         curr_num_items_ -= 1;
     }
 
+    // 判斷是否應該停止搜尋
     bool should_stop_search(dist_t candidate_dist, dist_t lowerBound) override {
+        // 如果候選點比最遠結果還遠，且已達最大數量，則停止
         if (candidate_dist > lowerBound && curr_num_items_ == max_num_candidates_) {
-            // new candidate can't improve found results
             return true;
         }
+        // 如果候選點超出半徑，且已達最小數量，則停止
         if (candidate_dist > epsilon_ && curr_num_items_ >= min_num_candidates_) {
-            // new candidate is out of epsilon region and
-            // minimum number of candidates is checked
             return true;
         }
         return false;
     }
 
+    // 判斷是否應該考慮一個候選點
     bool should_consider_candidate(dist_t candidate_dist, dist_t lowerBound) override {
         bool flag_consider_candidate = curr_num_items_ < max_num_candidates_ || lowerBound > candidate_dist;
         return flag_consider_candidate;
     }
 
+    // 判斷是否需要移除多餘的結果
     bool should_remove_extra() {
         bool flag_remove_extra = curr_num_items_ > max_num_candidates_;
         return flag_remove_extra;
     }
 
+    // 在搜尋結束後過濾最終結果
     void filter_results(std::vector<std::pair<dist_t, labeltype >> &candidates) override {
+        // 移除所有超出半徑的結果
         while (!candidates.empty() && candidates.back().first > epsilon_) {
             candidates.pop_back();
         }
+        // 確保結果數量不超過最大值
         while (candidates.size() > max_num_candidates_) {
             candidates.pop_back();
         }
